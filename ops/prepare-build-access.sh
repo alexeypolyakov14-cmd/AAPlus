@@ -6,6 +6,7 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || fail 'Run as root on the AA+ application server.'
 host=${1:?Pass the public SSH hostname or IPv4 address as the first argument}
 [[ $host =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || fail 'Invalid SSH hostname.'
+[[ $# == 1 || ( $# == 2 && $2 == --rotate ) ]] || fail 'Usage: prepare-build-access.sh HOST [--rotate]'
 
 account=aaplus-build-ssh
 description='AA+ read-only build export'
@@ -44,9 +45,13 @@ if [[ ! -e $key ]]; then
   ssh-keygen -q -t ed25519 -N '' -C "$account" -f "$stage/key"
   mv "$stage/key" "$key"
 fi
-public=$(ssh-keygen -y -P '' -f "$key")
-printf 'restrict,command="/usr/bin/tar -C %s -czf - Dockerfile start.sh nginx.conf.in models" %s\n' \
-  "$context" "$public" > "$stage/authorized_keys"
+write_authorization() {
+  local public
+  public=$(ssh-keygen -y -P '' -f "$1") || return 1
+  printf 'restrict,command="/usr/bin/tar -C %s -czf - Dockerfile start.sh nginx.conf.in models" %s\n' \
+    "$context" "$public"
+}
+write_authorization "$key" > "$stage/authorized_keys"
 
 printf '%s@%s\n' "$account" "$host" > "$stage/AA_BUILD_SSH_TARGET"
 for pub in /etc/ssh/ssh_host_{ecdsa,ed25519,rsa}_key.pub; do
@@ -58,11 +63,26 @@ done > "$stage/AA_BUILD_KNOWN_HOSTS"
 
 install -d -o root -g root -m 0755 "$account_home" "$account_home/.ssh"
 auth=$account_home/.ssh/authorized_keys
-if [[ -e $auth ]]; then
+pending=$secrets/.AA_BUILD_SSH_KEY.next
+if [[ ${2:-} == --rotate && ! -e $pending ]]; then
   cmp -s "$auth" "$stage/authorized_keys" || fail "Existing $auth differs; nothing replaced."
-else
+  ssh-keygen -q -t ed25519 -N '' -C "$account" -f "$stage/next"
+  mv -T "$stage/next" "$pending"
+fi
+if [[ -e $pending ]]; then
+  # Keep both files recoverable until sshd recognizes the replacement public key.
+  write_authorization "$pending" > "$stage/replacement"
+  if ! cmp -s "$auth" "$stage/replacement"; then
+    cmp -s "$auth" "$stage/authorized_keys" || fail "Existing $auth differs; nothing replaced."
+    install -o root -g root -m 0644 "$stage/replacement" "$auth.new"
+    mv -T "$auth.new" "$auth"
+  fi
+  mv -T "$pending" "$key"
+elif [[ ! -e $auth ]]; then
   install -o root -g root -m 0644 "$stage/authorized_keys" "$auth.new"
   mv -T "$auth.new" "$auth"
+else
+  cmp -s "$auth" "$stage/authorized_keys" || fail "Existing $auth differs; nothing replaced."
 fi
 for name in AA_BUILD_SSH_TARGET AA_BUILD_KNOWN_HOSTS; do
   mv "$stage/$name" "$secrets/$name"
