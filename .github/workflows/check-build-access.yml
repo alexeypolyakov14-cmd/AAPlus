@@ -1,0 +1,51 @@
+name: AA+ build access
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check-ssh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: aaplus-build
+    timeout-minutes: 5
+    steps:
+      - name: Verify SSH authentication without requesting a remote session
+        shell: bash
+        env:
+          SOURCE_TARGET: ${{ secrets.AA_BUILD_SSH_TARGET }}
+          SOURCE_KEY: ${{ secrets.AA_BUILD_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.AA_BUILD_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          fail() { printf '::error::%s\n' "$1"; exit 1; }
+          [[ $SOURCE_TARGET =~ ^aaplus-build-ssh@[A-Za-z0-9][A-Za-z0-9.-]*$ ]] ||
+            fail 'Check AA_BUILD_SSH_TARGET.'
+          printf '%s\n' "$SOURCE_KEY" > "$work/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$work/known_hosts"
+          unset SOURCE_KEY KNOWN_HOSTS
+          ssh-keygen -y -P '' -f "$work/key" >/dev/null 2>&1 ||
+            fail 'AA_BUILD_SSH_KEY is not a readable unencrypted private key.'
+          ssh-keygen -F "${SOURCE_TARGET#*@}" -f "$work/known_hosts" >/dev/null 2>&1 ||
+            fail 'AA_BUILD_KNOWN_HOSTS has no matching host entry.'
+
+          if ssh -fNM -T -S "$work/control" -F /dev/null -i "$work/key" -o BatchMode=yes \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+            -o ClearAllForwardings=yes -o ConnectionAttempts=2 -o "UserKnownHostsFile=$work/known_hosts" \
+            -- "$SOURCE_TARGET" 2>"$work/ssh-error"; then
+            ssh -F /dev/null -S "$work/control" -O check -- "$SOURCE_TARGET" 2>/dev/null
+            ssh -F /dev/null -S "$work/control" -O exit -- "$SOURCE_TARGET" 2>/dev/null
+            echo 'SSH authentication verified.'
+          elif grep -qi 'permission denied' "$work/ssh-error"; then
+            fail 'Server rejected the build key. Check that the most recent key was saved.'
+          elif grep -Eqi 'host key verification failed|host identification has changed|no .* host key is known' "$work/ssh-error"; then
+            fail 'Server host key did not match AA_BUILD_KNOWN_HOSTS.'
+          elif grep -Eqi 'timed out|refused|unreachable|resolve hostname|no route' "$work/ssh-error"; then
+            fail 'The GitHub runner could not reach the SSH service.'
+          else
+            fail 'SSH authentication could not be verified.'
+          fi
