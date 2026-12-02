@@ -5,8 +5,6 @@ on:
     paths:
       - .github/workflows/gpu-pilot.yml
       - .github/aa-panel-check
-  issues:
-    types: [closed]
   workflow_dispatch:
     inputs:
       operation:
@@ -42,15 +40,7 @@ jobs:
             jq -er '.provider | select(. == "demo" or . == "live") | "Panel OK (" + . + ")"'
 
   build-comfyui:
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.operation == 'build-comfyui') ||
-       (github.event_name == 'issues' && github.event.action == 'closed' &&
-        github.event.issue.id == 6750974003 && github.event.issue.title == 'build-comfyui' &&
-        github.event.issue.user.id == github.event.repository.owner.id &&
-        github.event.sender.id == github.event.repository.owner.id &&
-        github.actor_id == '287522604' && github.event.issue.state == 'closed' &&
-        github.run_attempt == '1'))
+    if: github.ref == 'refs/heads/main' && inputs.operation == 'build-comfyui'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: aaplus-build
@@ -58,23 +48,13 @@ jobs:
     permissions:
       packages: write
     steps:
-      - name: Check that the first request has no build run
-        if: github.event_name == 'issues'
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl --silent --show-error --fail --max-time 20 --retry 2 \
-            -H 'Accept: application/vnd.github+json' \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs?event=issues&head_sha=98bdf5810941bcfcb727356a712ec7906ee2494e&per_page=1" |
-            jq -e '.total_count == 0' >/dev/null
-
       - name: Получить файлы для сборки по ограниченному SSH-ключу
         shell: bash
         env:
           SOURCE_TARGET: ${{ secrets.AA_BUILD_SSH_TARGET }}
           SOURCE_KEY: ${{ secrets.AA_BUILD_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.AA_BUILD_KNOWN_HOSTS }}
-          COMFY_REV: ${{ github.event_name == 'issues' && '4ff9e8438fef74e5953a852e9ce22b738f0c837a' || inputs.comfy_revision }}
+          COMFY_REV: ${{ inputs.comfy_revision }}
         run: |
           set -euo pipefail
           if [[ ! $COMFY_REV =~ ^[0-9a-f]{40}$ ]]; then
@@ -104,7 +84,7 @@ jobs:
       - name: Собрать образ ComfyUI на временном сервере GitHub
         shell: bash
         env:
-          COMFY_REV: ${{ github.event_name == 'issues' && '4ff9e8438fef74e5953a852e9ce22b738f0c837a' || inputs.comfy_revision }}
+          COMFY_REV: ${{ inputs.comfy_revision }}
         run: |
           set -euo pipefail
           # The CUDA base image needs more disk space than a typical runner build.
