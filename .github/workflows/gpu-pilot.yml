@@ -1,5 +1,10 @@
 name: AA+ GPU pilot
 on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/gpu-pilot.yml
+      - .github/aa-panel-check
   workflow_dispatch:
     inputs:
       operation:
@@ -19,17 +24,16 @@ permissions: {}
 
 jobs:
   check-panel:
-    if: github.ref == 'refs/heads/main' && inputs.operation == 'check-panel'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.operation == 'check-panel')
     runs-on: ubuntu-latest
     timeout-minutes: 2
     env:
-      PANEL_ORIGIN: ${{ vars.AA_PANEL_ORIGIN }}
+      PANEL_ORIGIN: ${{ vars.AA_PANEL_ORIGIN || 'https://panel.aaplus.tech' }}
     steps:
       - name: Проверить публичную конфигурацию панели
         shell: bash
         run: |
           set -euo pipefail
-          : "${PANEL_ORIGIN:?Set the AA_PANEL_ORIGIN repository variable}"
           curl --proto '=https' --fail --silent --show-error --max-time 20 \
             "${PANEL_ORIGIN%/}/api/config" |
             jq -er '.provider | select(. == "demo" or . == "live") | "Panel OK (" + . + ")"'
