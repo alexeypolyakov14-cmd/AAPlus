@@ -24,50 +24,6 @@ on:
 permissions: {}
 
 jobs:
-  inspect-package:
-    if: github.event_name == 'push' && github.event.before == '774cb1e846b2c99f2c12404b9a8130cadc4feafe' && github.event.head_commit.message == 'Check visibility of the empty GHCR package after ComfyUI build 46935352210'
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    permissions:
-      packages: read
-      contents: read
-    steps:
-      - name: Inspect visibility and access for the empty package marker
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          umask 077
-          work=$(mktemp -d)
-          trap 'rm -rf -- "$work"' EXIT
-          path="${GITHUB_REPOSITORY,,}-comfyui"
-          name="${path##*/}"
-          endpoint="$GITHUB_API_URL/users/$GITHUB_REPOSITORY_OWNER/packages/container/$name"
-          for mode in signed anonymous; do
-            api_auth=()
-            registry_auth=()
-            if [[ $mode == signed ]]; then
-              api_auth=(-H "Authorization: Bearer $GH_TOKEN")
-              registry_auth=(-u "$GITHUB_ACTOR:$GH_TOKEN")
-            fi
-            status=$(curl -sS --max-time 20 --retry 2 -o "$work/meta" -w '%{http_code}' \
-              "${api_auth[@]}" -H 'Accept: application/vnd.github+json' "$endpoint")
-            visibility=$(jq -r '.visibility | if . == "private" or . == "public" or . == "internal" then . else "unknown" end' "$work/meta")
-            echo "Package metadata ($mode): HTTP $status, visibility=$visibility"
-            status=$(curl -sS --max-time 20 --retry 2 -o "$work/token" -w '%{http_code}' \
-              "${registry_auth[@]}" "https://ghcr.io/token?service=ghcr.io&scope=repository:$path:pull")
-            echo "Registry token ($mode): HTTP $status"
-            if [[ $status == 200 ]]; then
-              bearer=$(jq -er '.token // .access_token' "$work/token")
-              status=$(curl -sS -I --max-time 20 --retry 2 -o /dev/null -w '%{http_code}' \
-                -H "Authorization: Bearer $bearer" \
-                -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
-                "https://ghcr.io/v2/$path/manifests/init-46935352210-1")
-              echo "Empty marker manifest ($mode): HTTP $status"
-            fi
-          done
-
   check-panel:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.operation == 'check-panel')
     runs-on: ubuntu-latest
@@ -89,9 +45,40 @@ jobs:
     timeout-minutes: 90
     environment: aaplus-build
     concurrency: aaplus-comfyui-build
+    env:
+      COMFY_PACKAGE: ${{ vars.AA_COMFY_PACKAGE || 'aaplus-comfyui' }}
     permissions:
       packages: write
     steps:
+      - name: Проверить закрытый пакет до подключения к серверу
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ ! $COMFY_PACKAGE =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]]; then
+            echo '::error::Set AA_COMFY_PACKAGE to a GHCR package name in this owner namespace.'
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/check-ghcr-private.sh" <<'BASH'
+          set -euo pipefail
+          endpoint="$GITHUB_API_URL/users/$GITHUB_REPOSITORY_OWNER/packages/container/$COMFY_PACKAGE"
+          meta=$(mktemp)
+          trap 'rm -f -- "$meta"' EXIT
+          status=$(curl --silent --show-error --retry 2 --max-time 20 -o "$meta" -w '%{http_code}' \
+            -H "Authorization: Bearer $GHCR_TOKEN" -H 'Accept: application/vnd.github+json' "$endpoint")
+          if [[ $status != 200 ]]; then
+            echo "::error::Private GHCR package could not be verified (HTTP $status)."
+            exit 1
+          fi
+          if ! jq -e --arg name "$COMFY_PACKAGE" '.name == $name and .package_type == "container" and .visibility == "private"' "$meta" >/dev/null; then
+            echo '::error::GHCR did not report private visibility for the selected package.'
+            exit 1
+          fi
+          BASH
+          bash "$RUNNER_TEMP/check-ghcr-private.sh"
+          printf 'COMFY_IMAGE=ghcr.io/%s/%s\n' "${GITHUB_REPOSITORY_OWNER,,}" "$COMFY_PACKAGE" >> "$GITHUB_ENV"
+
       - name: Получить файлы для сборки по ограниченному SSH-ключу
         shell: bash
         env:
@@ -133,11 +120,10 @@ jobs:
           set -euo pipefail
           # The CUDA base image needs more disk space than a typical runner build.
           sudo rm -rf -- /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc
-          image="ghcr.io/${GITHUB_REPOSITORY,,}-comfyui"
           tag="build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           docker buildx build --platform linux/amd64 --build-arg "COMFY_REV=$COMFY_REV" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --tag "$image:$tag" --load --quiet "$RUNNER_TEMP/comfy-context"
+            --tag "$COMFY_IMAGE:$tag" --load --quiet "$RUNNER_TEMP/comfy-context"
 
       - name: Опубликовать образ в закрытый пакет GHCR
         shell: bash
@@ -150,35 +136,10 @@ jobs:
           trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-          package="${GITHUB_REPOSITORY##*/}-comfyui"
-          image="ghcr.io/${GITHUB_REPOSITORY,,}-comfyui"
           tag="build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          endpoint="$GITHUB_API_URL/users/$GITHUB_REPOSITORY_OWNER/packages/container/${package,,}"
-          metadata="$DOCKER_CONFIG/package.json"
-          package_status() {
-            curl --silent --show-error --max-time 20 --retry 2 -o "$metadata" -w '%{http_code}' \
-              -H "Authorization: Bearer $GHCR_TOKEN" -H 'Accept: application/vnd.github+json' "$endpoint"
-          }
-
-          status=$(package_status)
-          if [[ $status == 404 ]]; then
-            # Initialize GHCR with an empty image before sending any build layers.
-            printf 'FROM scratch\nLABEL org.opencontainers.image.source="%s/%s"\n' \
-              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" |
-              docker buildx build --platform linux/amd64 --provenance=false --push \
-                --tag "$image:init-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" -
-            for delay in 1 2 4 8 16; do
-              sleep "$delay"
-              status=$(package_status)
-              [[ $status == 404 ]] || break
-            done
-          fi
-          if [[ $status != 200 ]] || ! jq -e '.visibility == "private"' "$metadata" >/dev/null; then
-            echo '::error::Cannot confirm private GHCR visibility. ComfyUI image upload stopped.'
-            exit 1
-          fi
-          docker push --quiet "$image:$tag"
-          reference=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image:$tag" |
-            awk -v image="$image" 'index($0, image "@sha256:") == 1 {print $0}')
+          bash "$RUNNER_TEMP/check-ghcr-private.sh"
+          docker push --quiet "$COMFY_IMAGE:$tag"
+          reference=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$COMFY_IMAGE:$tag" |
+            awk -v image="$COMFY_IMAGE" 'index($0, image "@sha256:") == 1 {print $0}')
           [[ $reference =~ @sha256:[0-9a-f]{64}$ ]]
           printf 'Private image: `%s`\n' "$reference" >> "$GITHUB_STEP_SUMMARY"
