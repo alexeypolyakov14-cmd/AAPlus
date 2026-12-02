@@ -24,6 +24,50 @@ on:
 permissions: {}
 
 jobs:
+  inspect-package:
+    if: github.event_name == 'push' && github.event.before == '774cb1e846b2c99f2c12404b9a8130cadc4feafe' && github.event.head_commit.message == 'Check visibility of the empty GHCR package after ComfyUI build 46935352210'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      packages: read
+      contents: read
+    steps:
+      - name: Inspect visibility and access for the empty package marker
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          path="${GITHUB_REPOSITORY,,}-comfyui"
+          name="${path##*/}"
+          endpoint="$GITHUB_API_URL/users/$GITHUB_REPOSITORY_OWNER/packages/container/$name"
+          for mode in signed anonymous; do
+            api_auth=()
+            registry_auth=()
+            if [[ $mode == signed ]]; then
+              api_auth=(-H "Authorization: Bearer $GH_TOKEN")
+              registry_auth=(-u "$GITHUB_ACTOR:$GH_TOKEN")
+            fi
+            status=$(curl -sS --max-time 20 --retry 2 -o "$work/meta" -w '%{http_code}' \
+              "${api_auth[@]}" -H 'Accept: application/vnd.github+json' "$endpoint")
+            visibility=$(jq -r '.visibility | if . == "private" or . == "public" or . == "internal" then . else "unknown" end' "$work/meta")
+            echo "Package metadata ($mode): HTTP $status, visibility=$visibility"
+            status=$(curl -sS --max-time 20 --retry 2 -o "$work/token" -w '%{http_code}' \
+              "${registry_auth[@]}" "https://ghcr.io/token?service=ghcr.io&scope=repository:$path:pull")
+            echo "Registry token ($mode): HTTP $status"
+            if [[ $status == 200 ]]; then
+              bearer=$(jq -er '.token // .access_token' "$work/token")
+              status=$(curl -sS -I --max-time 20 --retry 2 -o /dev/null -w '%{http_code}' \
+                -H "Authorization: Bearer $bearer" \
+                -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+                "https://ghcr.io/v2/$path/manifests/init-46935352210-1")
+              echo "Empty marker manifest ($mode): HTTP $status"
+            fi
+          done
+
   check-panel:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.operation == 'check-panel')
     runs-on: ubuntu-latest
@@ -40,42 +84,21 @@ jobs:
             jq -er '.provider | select(. == "demo" or . == "live") | "Panel OK (" + . + ")"'
 
   build-comfyui:
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.operation == 'build-comfyui') ||
-       (github.event_name == 'push' && github.actor_id == '287522604' &&
-        github.run_attempt == '1' && github.event.forced == false &&
-        github.event.before == 'bad8709318c7842dec5f19219fa832a7ab84329e' &&
-        github.event.head_commit.message == 'Build private ComfyUI once by owner request AAPlus-2-20261202'))
+    if: github.ref == 'refs/heads/main' && inputs.operation == 'build-comfyui'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: aaplus-build
     concurrency: aaplus-comfyui-build
     permissions:
-      actions: read
       packages: write
     steps:
-      - name: Check that the earlier issue requests did not start a build
-        if: github.event_name == 'push'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          for revision in 98bdf5810941bcfcb727356a712ec7906ee2494e 80db6561f3b295e327e33af0ef432686cde75f37; do
-            curl --fail --silent --show-error --retry 3 --max-time 25 \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/gpu-pilot.yml/runs?event=issues&head_sha=$revision&per_page=1" |
-              jq -e '.total_count == 0' >/dev/null
-          done
-
       - name: Получить файлы для сборки по ограниченному SSH-ключу
         shell: bash
         env:
           SOURCE_TARGET: ${{ secrets.AA_BUILD_SSH_TARGET }}
           SOURCE_KEY: ${{ secrets.AA_BUILD_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.AA_BUILD_KNOWN_HOSTS }}
-          COMFY_REV: ${{ github.event_name == 'push' && '4ff9e8438fef74e5953a852e9ce22b738f0c837a' || inputs.comfy_revision }}
+          COMFY_REV: ${{ inputs.comfy_revision }}
         run: |
           set -euo pipefail
           if [[ ! $COMFY_REV =~ ^[0-9a-f]{40}$ ]]; then
@@ -105,7 +128,7 @@ jobs:
       - name: Собрать образ ComfyUI на временном сервере GitHub
         shell: bash
         env:
-          COMFY_REV: ${{ github.event_name == 'push' && '4ff9e8438fef74e5953a852e9ce22b738f0c837a' || inputs.comfy_revision }}
+          COMFY_REV: ${{ inputs.comfy_revision }}
         run: |
           set -euo pipefail
           # The CUDA base image needs more disk space than a typical runner build.
