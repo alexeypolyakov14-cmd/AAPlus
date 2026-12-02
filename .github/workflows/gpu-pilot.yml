@@ -24,6 +24,69 @@ on:
 permissions: {}
 
 jobs:
+  prepare-private-package:
+    if: github.event_name == 'push' && github.actor_id == '287522604' && github.run_attempt == '1' && github.event.before == '7df363c216727284f44b503ff554c1c04719616b' && github.event.head_commit.message == 'Initialize and verify a new GHCR destination for the private ComfyUI image'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - name: Initialize an empty package and verify registry access
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          PACKAGE_NAME: aaplus-comfyui-private
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          export DOCKER_CONFIG="$work/docker"
+          mkdir "$DOCKER_CONFIG"
+          path="${GITHUB_REPOSITORY_OWNER,,}/$PACKAGE_NAME"
+          tag="access-check-$GITHUB_RUN_ID"
+          endpoint="$GITHUB_API_URL/users/$GITHUB_REPOSITORY_OWNER/packages/container/$PACKAGE_NAME"
+          package_status() {
+            curl --silent --show-error --retry 2 --max-time 20 -o "$work/meta" -w '%{http_code}' \
+              -H "Authorization: Bearer $GHCR_TOKEN" -H 'Accept: application/vnd.github+json' "$endpoint"
+          }
+          is_private() {
+            jq -e --arg name "$PACKAGE_NAME" \
+              '.name == $name and .package_type == "container" and .visibility == "private"' "$work/meta" >/dev/null
+          }
+          code=$(package_status)
+          if [[ $code != 404 ]]; then
+            [[ $code == 200 ]] && is_private || { echo "::error::Existing package is unavailable or not private (HTTP $code)."; exit 1; }
+          fi
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          printf 'FROM scratch\nLABEL description="Registry access check"\n' |
+            docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+              --tag "ghcr.io/$path:$tag" --push -
+          for delay in 1 2 4 8 16; do
+            code=$(package_status)
+            [[ $code == 404 ]] || break
+            sleep "$delay"
+          done
+          [[ $code == 200 ]] || { echo "::error::Package metadata HTTP $code."; exit 1; }
+          visible=$(jq -r '.visibility | if . == "private" or . == "public" or . == "internal" then . else "unknown" end' "$work/meta")
+          echo "Package visibility: $visible"
+          is_private || { echo '::error::Private visibility was not confirmed.'; exit 1; }
+          docker buildx imagetools inspect "ghcr.io/$path:$tag" >/dev/null
+          token_http=$(curl --silent --show-error --retry 2 --max-time 20 -o "$work/anonymous" -w '%{http_code}' \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:$path:pull")
+          case "$token_http" in
+            401|403) ;;
+            200)
+              anon=$(jq -er '.token // .access_token' "$work/anonymous")
+              manifest_http=$(curl --silent --show-error --head --max-time 20 --retry 2 -o /dev/null -w '%{http_code}' \
+                -H "Authorization: Bearer $anon" -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+                "https://ghcr.io/v2/$path/manifests/$tag")
+              [[ $manifest_http == 401 || $manifest_http == 403 || $manifest_http == 404 ]] || { echo "::error::Anonymous manifest check returned HTTP $manifest_http."; exit 1; }
+              ;;
+            *) echo "::error::Anonymous token check returned HTTP $token_http."; exit 1 ;;
+          esac
+          echo "Private package verified: ghcr.io/$path"
+
   check-panel:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.operation == 'check-panel')
     runs-on: ubuntu-latest
