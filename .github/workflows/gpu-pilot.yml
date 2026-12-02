@@ -1,0 +1,98 @@
+name: AA+ GPU pilot
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Действие
+        type: choice
+        options:
+          - check-panel
+          - build-comfyui
+        default: check-panel
+        required: true
+      comfy_revision:
+        description: Для сборки укажите полный SHA коммита ComfyUI
+        type: string
+        required: false
+
+permissions: {}
+
+jobs:
+  check-panel:
+    if: github.ref == 'refs/heads/main' && inputs.operation == 'check-panel'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      PANEL_ORIGIN: ${{ vars.AA_PANEL_ORIGIN }}
+    steps:
+      - name: Проверить публичную конфигурацию панели
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${PANEL_ORIGIN:?Set the AA_PANEL_ORIGIN repository variable}"
+          curl --proto '=https' --fail --silent --show-error --max-time 20 \
+            "${PANEL_ORIGIN%/}/api/config" |
+            jq -er '.provider | select(. == "demo" or . == "live") | "Panel OK (" + . + ")"'
+
+  build-comfyui:
+    if: github.ref == 'refs/heads/main' && inputs.operation == 'build-comfyui'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: aaplus-build
+    concurrency: aaplus-comfyui-build
+    permissions:
+      packages: write
+    steps:
+      - name: Получить файлы для сборки по ограниченному SSH-ключу
+        shell: bash
+        env:
+          SOURCE_TARGET: ${{ secrets.AA_BUILD_SSH_TARGET }}
+          SOURCE_KEY: ${{ secrets.AA_BUILD_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.AA_BUILD_KNOWN_HOSTS }}
+          COMFY_REV: ${{ inputs.comfy_revision }}
+        run: |
+          set -euo pipefail
+          if [[ ! $COMFY_REV =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Enter the full 40-character ComfyUI commit SHA.'
+            exit 1
+          fi
+          : "${SOURCE_TARGET:?Missing AA_BUILD_SSH_TARGET}"
+          : "${SOURCE_KEY:?Missing AA_BUILD_SSH_KEY}"
+          : "${KNOWN_HOSTS:?Missing AA_BUILD_KNOWN_HOSTS}"
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$SOURCE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          context="$RUNNER_TEMP/comfy-context"
+          mkdir "$context"
+          ssh -T -F /dev/null -i "$ssh_dir/key" -o BatchMode=yes \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -- "$SOURCE_TARGET" export-comfyui |
+            tar --extract --gzip --directory "$context" --no-same-owner --no-same-permissions
+          for file in Dockerfile nginx.conf.in start.sh; do test -f "$context/$file"; done
+          test -d "$context/models"
+          if ! find "$context/models" -type f ! -name '.keep' -print -quit | grep -q .; then
+            echo '::warning::The image will have no bundled model weights.'
+          fi
+
+      - name: Собрать образ и опубликовать в GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMFY_REV: ${{ inputs.comfy_revision }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          unset GHCR_TOKEN
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-comfyui"
+          tag="build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          metadata="$RUNNER_TEMP/image-metadata.json"
+          docker buildx build --platform linux/amd64 --build-arg "COMFY_REV=$COMFY_REV" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --tag "$image:$tag" --push --metadata-file "$metadata" "$RUNNER_TEMP/comfy-context"
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$metadata")
+          printf 'Image: `%s@%s`\n' "$image" "$digest" >> "$GITHUB_STEP_SUMMARY"
